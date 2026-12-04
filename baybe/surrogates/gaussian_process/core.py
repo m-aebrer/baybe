@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import gc
 import importlib
+import operator
 import os
 import warnings
-from functools import partial
-from typing import TYPE_CHECKING, ClassVar
+from copy import deepcopy
+from functools import partial, reduce
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pandas as pd
-from attrs import Converter, define, field, fields
+from attrs import Converter, define, field
 from attrs.converters import optional as optional_c
 from attrs.converters import pipe
 from attrs.validators import instance_of, is_callable, optional
-from typing_extensions import Self, assert_never, override
+from typing_extensions import Self, override
 
 from baybe.exceptions import (
     DeprecationError,
@@ -24,13 +26,14 @@ from baybe.exceptions import (
     _UnsupportedSearchSpaceAttributeError,
 )
 from baybe.kernels.base import Kernel
-from baybe.kernels.basic import IndexKernel, PositiveIndexKernel
+from baybe.kernels.basic import _VanishingKernel
 from baybe.objectives.base import Objective
 from baybe.parameters.base import Parameter
 from baybe.parameters.categorical import TaskParameter
 from baybe.parameters.enum import TransferLearningMode
 from baybe.searchspace.core import SearchSpace
 from baybe.surrogates.base import Surrogate
+from baybe.surrogates.gaussian_process import _override
 from baybe.surrogates.gaussian_process.components.fit_criterion import (
     FitCriterion,
     FitCriterionFactoryProtocol,
@@ -63,7 +66,8 @@ from baybe.utils.conversion import to_string
 from baybe.utils.dataframe import to_tensor
 
 if TYPE_CHECKING:
-    from botorch.models.gpytorch import GPyTorchModel
+    from botorch.models import SingleTaskGP
+    from botorch.models.model import Model
     from botorch.models.transforms.input import InputTransform, Normalize
     from botorch.models.transforms.outcome import OutcomeTransform, Standardize
     from botorch.posteriors import Posterior
@@ -71,6 +75,8 @@ if TYPE_CHECKING:
     from gpytorch.likelihoods import Likelihood as GPyTorchLikelihood
     from gpytorch.means import Mean as GPyTorchMean
     from torch import Tensor
+
+    from baybe.parameters.selectors import ParameterSelectorProtocol
 
 
 @define
@@ -90,14 +96,6 @@ class _ModelContext:
     def task_idx(self) -> int | None:
         """The computational column index of the task parameter, if available."""
         return self.searchspace.task_idx
-
-    @property
-    def tl_override(self) -> TransferLearningMode | None:
-        """The task parameter's transfer learning override, if any."""
-        task_param = self.searchspace._task_parameter
-        return (
-            None if task_param is None else task_param.override_transfer_learning_mode
-        )
 
     @property
     def is_multitask(self) -> bool:
@@ -161,11 +159,19 @@ class GaussianProcessSurrogate(Surrogate):
     # to `optimize_acqf_*`, which is configured to be called on the original scale.
     # Moving the scaling operation into the botorch GP object avoids this conflict.
 
+    supports_kernel_overrides: ClassVar[bool] = True
+    # See base class.
+
     supports_transfer_learning: ClassVar[bool] = True
     # See base class.
 
     _custom_kernel: bool = field(init=False, default=False, repr=False, eq=False)
-    # For deprecation only!
+    """Legacy flag for custom surrogate kernels affected by task-attachment changes.
+
+    Parameter overrides do not set this flag: default residual construction still
+    attaches the default task kernel unless an explicit TL override replaces it.
+    This flag does not classify the final composed covariance.
+    """
 
     kernel_factory: KernelFactoryProtocol | None = field(
         alias="kernel_or_factory",
@@ -185,9 +191,18 @@ class GaussianProcessSurrogate(Surrogate):
         * :obj:`.components.kernel.KernelFactoryProtocol`
         * :class:`gpytorch.kernels.Kernel`
 
-    If a :class:`.TaskParameter` sets ``override_transfer_learning_mode``, this must
-    reduce to a task-free BayBE kernel or an :class:`.IncompatibleOverrideError` is
-    raised.
+    A :attr:`~baybe.parameters.base.Parameter.override_kernel` removes its parameter
+    from this kernel and contributes a separate multiplicative factor. For task
+    parameters, it is derived from
+    :attr:`~baybe.parameters.categorical.TaskParameter.override_transfer_learning_mode`
+    and replaces the task factor in the same way. When not all parameters are removed
+    by an override, the configured kernel or factory must support excluding the
+    overridden parameters; otherwise,
+    :class:`~baybe.exceptions.IncompatibleOverrideError` is raised. If all parameters
+    are overridden, this kernel or factory is not used. Without overrides, it is used
+    unchanged.
+
+    See :ref:`parameter_kernel_overrides` for details and limitations.
     """
 
     mean_factory: MeanFactoryProtocol | None = field(
@@ -238,8 +253,8 @@ class GaussianProcessSurrogate(Surrogate):
     _symmetries: tuple[Symmetry, ...] = field(factory=tuple, init=False, eq=False)
     """Symmetries for future architecture adjustments (e.g., invariant kernels)."""
 
-    # TODO: type should be SingleTaskGP | None but is currently omitted due to:
-    #   https://github.com/python-attrs/cattrs/issues/531
+    # TODO: type should be `SingleTaskGP | RGPEModel | None` but is currently omitted
+    #   due to: https://github.com/python-attrs/cattrs/issues/531
     _model = field(init=False, default=None, eq=False)
     """The fitted BoTorch model."""
 
@@ -302,10 +317,9 @@ class GaussianProcessSurrogate(Surrogate):
         )
         module = importlib.import_module(module_name)
 
-        # TODO[typing]: https://github.com/facebook/pyrefly/issues/4467
-        kernel = kernel_or_factory or getattr(module, "KERNEL_FACTORY")  # pyrefly: ignore[not-callable]
-        mean = mean_or_factory or getattr(module, "MEAN_FACTORY")  # pyrefly: ignore[not-callable]
-        likelihood = likelihood_or_factory or getattr(module, "LIKELIHOOD_FACTORY")  # pyrefly: ignore[not-callable]
+        kernel = kernel_or_factory or getattr(module, "KERNEL_FACTORY")
+        mean = mean_or_factory or getattr(module, "MEAN_FACTORY")
+        likelihood = likelihood_or_factory or getattr(module, "LIKELIHOOD_FACTORY")
         fit_criterion = fit_criterion_or_factory or getattr(
             module, "FIT_CRITERION_FACTORY"
         )
@@ -371,7 +385,7 @@ class GaussianProcessSurrogate(Surrogate):
         )
 
     @override
-    def to_botorch(self) -> GPyTorchModel:
+    def to_botorch(self) -> Model:
         if self._model is None:
             raise ModelNotTrainedError(
                 "The surrogate must be trained before a BoTorch model can be created."
@@ -397,129 +411,163 @@ class GaussianProcessSurrogate(Surrogate):
         return self._model.posterior(candidates_comp_scaled)
 
     def _resolve_kernel(self, context: _ModelContext) -> GPyTorchKernel:
-        """Resolve the GP kernel, dispatching on task parameter overrides.
+        """Resolve the GP kernel, applying parameter-specific overrides.
+
+        The effective kernel is the surrogate kernel restricted to the
+        non-overridden dimensions, multiplied by one factor per non-vanishing override.
 
         Args:
-            context: The model context providing searchspace information.
+            context: The model context providing the inputs and override settings.
 
         Raises:
-            IncompatibleOverrideError: If a transfer learning override is combined
-                with a kernel or kernel factory that cannot be reduced to a task-free
-                base kernel operating on parameter names.
+            ValueError: If the resolved kernels violate the override partition.
+            IncompatibleOverrideError: If no kernel factor remains.
 
         Returns:
-            The constructed gpytorch kernel.
+            The resolved and partition-validated kernel.
         """
         searchspace = context.searchspace
-        task_param = searchspace._task_parameter
-        tl_override = context.tl_override
+        overrides = _override.extract_parameter_kernel_overrides(searchspace)
 
-        if tl_override is None:
-            # No override: let the factory handle everything (default path)
-            kernel_factory = self.kernel_factory or BayBEKernelFactory()
-            kernel = kernel_factory(
+        excluded_names = {
+            p.name for p in searchspace.parameters if p.override_kernel is not None
+        }
+        residual = self._resolve_residual_kernel(context, excluded_names)
+        excluded_dimensions = {
+            i
+            for name in excluded_names
+            for i in searchspace.get_comp_rep_parameter_indices(name)
+        }
+        for name, kernel in overrides:
+            expected = set(searchspace.get_comp_rep_parameter_indices(name))
+            actual = _override.get_active_dimensions(kernel, searchspace)
+            if actual != expected:
+                raise ValueError(
+                    f"The kernel override for '{name}' has 'active_dims' {actual}, "
+                    f"but must use exactly the parameter indices {expected}."
+                )
+
+        if residual is not None and excluded_names:
+            allowed = (
+                set(range(len(searchspace.comp_rep_columns))) - excluded_dimensions
+            )
+            actual = _override.get_active_dimensions(residual, searchspace)
+            if not actual <= allowed:
+                raise ValueError(
+                    f"The residual kernel's 'active_dims' {actual} must be a subset "
+                    f"of the non-overridden indices {allowed}."
+                )
+        factors = [k for _, k in overrides]
+        if residual is not None:
+            factors.insert(0, residual)
+        if not factors:
+            raise IncompatibleOverrideError(
+                "The kernel overrides leave no parameter contributing a kernel."
+            )
+        return reduce(operator.mul, factors)
+
+    def _resolve_residual_kernel(
+        self, context: _ModelContext, excluded_names: set[str]
+    ) -> GPyTorchKernel | None:
+        """Resolve the surrogate kernel restricted to the non-excluded dimensions.
+
+        This is intentionally task-agnostic: it only removes ``excluded_names``.
+        A task parameter is excluded here only if a transfer-learning override
+        already replaced it; otherwise it is preserved by the surrogate kernel.
+        """
+        searchspace = context.searchspace
+        factory = self.kernel_factory or BayBEKernelFactory()
+        if not excluded_names:
+            kernel = factory(searchspace, context.objective, context.measurements)
+            if isinstance(kernel, _VanishingKernel):
+                raise IncompatibleOverrideError(
+                    f"A '{_VanishingKernel.__name__}' requires at least one "
+                    f"non-vanishing kernel override."
+                )
+            return (
+                kernel.to_gpytorch(searchspace)
+                if isinstance(kernel, Kernel)
+                else kernel
+            )
+
+        if all(p.name in excluded_names for p in searchspace.parameters):
+            return None
+
+        # Default kernel: build the (task-free) numerical base restricted to the
+        # remaining parameters and re-add the default task kernel unless overridden.
+        if isinstance(factory, BayBEKernelFactory):
+            return self._resolve_default_base(
+                context, excluded_names, factory.parameter_selector
+            )
+
+        # A fixed kernel is reduced directly by removing the excluded parameters.
+        if isinstance(factory, PlainGPComponentFactory):
+            spec = _override.reduce_kernel_spec(
+                factory.component, excluded_names, searchspace, factory
+            )
+            return None if spec is None else spec.to_gpytorch(searchspace)
+
+        # Any other callable factory: call it on the reduced space and reduce the
+        # returned BayBE kernel. Factories needing full-space information or
+        # returning a raw kernel are unsupported.
+        reduced_space = searchspace._drop_parameters(excluded_names)
+        try:
+            returned = factory(reduced_space, context.objective, context.measurements)
+        except (
+            IncompatibleSearchSpaceError,
+            _UnsupportedSearchSpaceAttributeError,
+        ) as ex:
+            _override.raise_incompatible_override(excluded_names, factory, ex)
+        spec = _override.reduce_kernel_spec(
+            returned, excluded_names, searchspace, factory
+        )
+        return None if spec is None else spec.to_gpytorch(searchspace)
+
+    def _resolve_default_base(
+        self,
+        context: _ModelContext,
+        excluded_names: set[str],
+        selector: ParameterSelectorProtocol | None,
+    ) -> GPyTorchKernel | None:
+        """Resolve the default kernel base, excluding the given parameters.
+
+        The numerical base always excludes the task; the default task kernel is
+        re-added unless the task is itself overridden (i.e. already excluded).
+        """
+        # TODO: This method might become obsolete once it can be married with the lazy
+        #  searchspace updates. In that case, it should be reworked so it is largely or
+        #  fully replaced by a simple factory call.
+
+        from baybe.surrogates.gaussian_process.presets.baybe import (
+            _BayBENumericalKernelFactory,
+            _BayBETaskKernelFactory,
+        )
+
+        searchspace = context.searchspace
+        task_param = searchspace._task_parameter
+
+        keep: ParameterSelectorProtocol = lambda parameter: (  # noqa: E731
+            parameter.name not in excluded_names
+            and parameter is not task_param
+            and (selector is None or selector(parameter))
+        )
+        factors: list[GPyTorchKernel] = []
+        if any(keep(p) for p in searchspace.parameters):
+            base = _BayBENumericalKernelFactory(parameter_selector=keep)(
                 searchspace, context.objective, context.measurements
             )
-            if isinstance(kernel, Kernel):
-                kernel = kernel.to_gpytorch(searchspace=searchspace)
-            return kernel
+            factors.append(
+                base.to_gpytorch(searchspace) if isinstance(base, Kernel) else base
+            )
+        if task_param is not None and task_param.name not in excluded_names:
+            task = _BayBETaskKernelFactory()(
+                searchspace, context.objective, context.measurements
+            )
+            factors.append(
+                task.to_gpytorch(searchspace) if isinstance(task, Kernel) else task
+            )
 
-        assert task_param is not None  # a set override implies a task parameter
-
-        # Override is set: assemble the prescribed task kernel
-        n_tasks = searchspace.n_tasks
-        task_kernel_cls: type[IndexKernel]
-        match tl_override:
-            case TransferLearningMode.POSITIVE_INDEX_KERNEL:
-                task_kernel_cls = PositiveIndexKernel
-            case TransferLearningMode.INDEX_KERNEL:
-                task_kernel_cls = IndexKernel
-            case _:
-                assert_never(tl_override)
-        task_kernel_spec = task_kernel_cls(
-            num_tasks=n_tasks, rank=n_tasks, parameter_names=(task_param.name,)
-        )
-
-        # Default factory (None or a `BayBEKernelFactory` without a custom parameter
-        # selector): reuse the ICM machinery on the full searchspace, which builds the
-        # task-excluded base kernel and combines it with the prescribed task kernel.
-        # This avoids the reduced searchspace, on which the default factory's numerical
-        # kernel cannot resolve its active dimensions. A `BayBEKernelFactory` carrying a
-        # custom selector falls through to the general factory path below, so the
-        # selector is honored (or loudly rejected when it cannot be).
-        if self.kernel_factory is None or (
-            isinstance(self.kernel_factory, BayBEKernelFactory)
-            and self.kernel_factory.parameter_selector is None
-        ):
-            icm = ICMKernelFactory(task_kernel_or_factory=task_kernel_spec)
-            kernel = icm(searchspace, context.objective, context.measurements)
-            if isinstance(kernel, Kernel):
-                kernel = kernel.to_gpytorch(searchspace=searchspace)
-            return kernel
-
-        # Otherwise, build a task-free base kernel and attach the prescribed task
-        # kernel manually.
-        effective_factory = self.kernel_factory
-        incompatible_message = (
-            f"The '{TaskParameter.__name__}' '{task_param.name}' specifies "
-            f"'{fields(TaskParameter).override_transfer_learning_mode.name}="
-            f"{tl_override.name}', which requires a "
-            f"kernel (factory) that yields a task-free BayBE kernel operating on "
-            f"parameter names. The provided kernel factory "
-            f"'{type(effective_factory).__name__}' does not satisfy this (e.g., it "
-            f"returns a raw gpytorch kernel or already operates on the task "
-            f"parameter)."
-        )
-
-        if isinstance(self.kernel_factory, PlainGPComponentFactory):
-            # A fixed kernel was provided: strip the task parameter directly.
-            component = self.kernel_factory.component
-            if not isinstance(component, Kernel):
-                raise IncompatibleOverrideError(incompatible_message)
-            try:
-                base_spec = component._without_parameter(task_param.name, searchspace)
-            except TypeError as ex:
-                raise IncompatibleOverrideError(incompatible_message) from ex
-        else:
-            # Call the factory on a reduced (task-free) searchspace so that it
-            # produces only the base kernel. Factories that need computational
-            # information unavailable on the reduced space, or that return a raw
-            # gpytorch kernel, are not supported.
-            reduced_searchspace = searchspace._drop_parameters({task_param.name})
-            try:
-                factory_kernel = effective_factory(
-                    reduced_searchspace, context.objective, context.measurements
-                )
-            except (
-                IncompatibleSearchSpaceError,
-                _UnsupportedSearchSpaceAttributeError,
-            ) as ex:
-                raise IncompatibleOverrideError(incompatible_message) from ex
-            if not isinstance(factory_kernel, Kernel):
-                raise IncompatibleOverrideError(incompatible_message)
-            # Normalize to an explicitly task-free spec.
-            try:
-                base_spec = factory_kernel._without_parameter(
-                    task_param.name, searchspace
-                )
-            except TypeError as ex:
-                raise IncompatibleOverrideError(incompatible_message) from ex
-
-        # Stripping left no base kernel: return only the prescribed task kernel.
-        if base_spec is None:
-            return task_kernel_spec.to_gpytorch(searchspace=searchspace)
-
-        # Combine base and task kernel via the ICM machinery (as in the default-factory
-        # branch above), which converts both on the full searchspace and validates the
-        # dimension partitioning between base and task kernel.
-        icm = ICMKernelFactory(
-            base_kernel_or_factory=base_spec,
-            task_kernel_or_factory=task_kernel_spec,
-        )
-        kernel = icm(searchspace, context.objective, context.measurements)
-        if isinstance(kernel, Kernel):
-            kernel = kernel.to_gpytorch(searchspace=searchspace)
-        return kernel
+        return reduce(operator.mul, factors) if factors else None
 
     def _resolve_components(
         self, context: _ModelContext
@@ -527,11 +575,17 @@ class GaussianProcessSurrogate(Surrogate):
         """Resolve factory fields to concrete components.
 
         Resolves ``None`` fields to BayBE defaults and calls the factories with
-        the given context. This handles the standard resolution path.
+        the given context. This handles the standard resolution path. If the task
+        parameter's transfer learning mode models no task kernel, the non-kernel
+        components are built for the reduced search space without it.
 
         Args:
             context: The model context providing searchspace, objective, and
                 measurements.
+
+        Raises:
+            IncompatibleSearchSpaceError: If a non-kernel factory cannot handle the
+                reduced search space without the task parameter.
 
         Returns:
             A tuple of (kernel, mean, likelihood, criterion).
@@ -542,17 +596,26 @@ class GaussianProcessSurrogate(Surrogate):
 
         kernel = self._resolve_kernel(context)
 
-        mean = mean_factory(
-            context.searchspace, context.objective, context.measurements
-        )
+        searchspace = context.searchspace
+        task_param = searchspace._task_parameter
+        if task_param is not None and isinstance(
+            task_param.override_kernel, _VanishingKernel
+        ):
+            searchspace = searchspace._drop_parameters({task_param.name})
 
-        likelihood = likelihood_factory(
-            context.searchspace, context.objective, context.measurements
-        )
-
-        criterion = criterion_factory(
-            context.searchspace, context.objective, context.measurements
-        )
+        args = (searchspace, context.objective, context.measurements)
+        # User-specified factories may access attributes that are blocked on the
+        # reduced search space
+        try:
+            mean = mean_factory(*args)
+            likelihood = likelihood_factory(*args)
+            criterion = criterion_factory(*args)
+        except _UnsupportedSearchSpaceAttributeError as ex:
+            raise IncompatibleSearchSpaceError(
+                "The mean, likelihood and fit criterion factories must support the "
+                "reduced search space without the task parameter when its kernel "
+                "vanishes."
+            ) from ex
 
         return kernel, mean, likelihood, criterion
 
@@ -572,14 +635,18 @@ class GaussianProcessSurrogate(Surrogate):
 
         context = _ModelContext(self._searchspace, self._objective, self._measurements)
 
-        # Check for custom kernel + multi-task clash (only relevant when no
-        # override_transfer_learning_mode is set, since the override mechanism
-        # handles task kernel attachment explicitly).
-        has_tl_override = context.tl_override is not None
+        task_param = self._searchspace._task_parameter
+
+        # Check for custom kernel + multi-task clash (only relevant when the task
+        # parameter has no kernel override, since the override mechanism handles task
+        # kernel attachment explicitly).
+        has_task_override = (
+            task_param is not None and task_param.override_kernel is not None
+        )
         if (
             context.is_multitask
             and self._custom_kernel
-            and not has_tl_override
+            and not has_task_override
             and not strtobool(os.getenv("BAYBE_DISABLE_CUSTOM_KERNEL_WARNING", "False"))
         ):
             raise DeprecationError(
@@ -602,20 +669,38 @@ class GaussianProcessSurrogate(Surrogate):
         ### Input/output scaling
         # NOTE: For GPs, we let BoTorch handle scaling (see [Scaling Workaround] above)
         input_transform = self._make_input_transform(context)
-        outcome_transform = self._make_outcome_transform(train_y)
 
         ### Model construction and fitting
-        self._model = botorch.models.SingleTaskGP(
-            train_x,
-            train_y,
-            input_transform=input_transform,
-            outcome_transform=outcome_transform,
-            mean_module=mean,
-            covar_module=kernel,
-            likelihood=likelihood,
-        )
-        mll = criterion.to_gpytorch(self._model.likelihood, self._model)
-        botorch.fit.fit_gpytorch_mll(mll)
+        def fit_gp(
+            x: Tensor, y: Tensor, /, *, copy_components: bool = False
+        ) -> SingleTaskGP:
+            model_kwargs: dict[str, Any] = {
+                "input_transform": input_transform,
+                "mean_module": mean,
+                "covar_module": kernel,
+                "likelihood": likelihood,
+            }
+            if copy_components:
+                model_kwargs = deepcopy(model_kwargs)
+            model_kwargs["outcome_transform"] = self._make_outcome_transform(y)
+            model = botorch.models.SingleTaskGP(x, y, **model_kwargs)
+            botorch.fit.fit_gpytorch_mll(criterion.to_gpytorch(model.likelihood, model))
+            return model
+
+        if (
+            task_param is not None
+            and task_param.override_transfer_learning_mode is TransferLearningMode.RGPE
+        ):
+            from baybe.surrogates.gaussian_process._rgpe import RGPEModel
+
+            self._model = RGPEModel.from_searchspace(
+                context.searchspace,
+                train_x,
+                train_y,
+                partial(fit_gp, copy_components=True),
+            )
+        else:
+            self._model = fit_gp(train_x, train_y)
 
     @override
     def __str__(self) -> str:
@@ -639,7 +724,7 @@ class GaussianProcessSurrogate(Surrogate):
 
 
 def _make_posterior_mean_module(
-    model: GPyTorchModel,
+    model: Model,
     input_transform: Normalize,
     outcome_transform: Standardize,
 ) -> GPyTorchMean:
@@ -695,8 +780,13 @@ def _make_posterior_mean_module(
         @override
         def forward(self, x: Tensor) -> Tensor:
             """Compute the prior mean in the new GP's standardized output space."""
+            from botorch.posteriors import GPyTorchPosterior
+
             x_raw = input_transform.untransform(x)
-            posterior_mean = self.gp.posterior(x_raw).mean
+            posterior = self.gp.posterior(x_raw)
+            # Gaussian, since the GP's outcome transform is affine
+            assert isinstance(posterior, GPyTorchPosterior)
+            posterior_mean = posterior.mean
             standardized, _ = outcome_transform(posterior_mean)
             return standardized.squeeze(-1)
 

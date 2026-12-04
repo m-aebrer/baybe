@@ -6,10 +6,11 @@ from functools import cached_property
 import numpy as np
 import pandas as pd
 from attr.converters import optional as optional_c
-from attrs import Converter, define, field
+from attrs import Converter, define, field, fields
 from attrs.validators import deep_iterable, instance_of, min_len
-from typing_extensions import override
+from typing_extensions import assert_never, override
 
+from baybe.kernels.base import Kernel
 from baybe.parameters.base import _DiscreteLabelLikeParameter
 from baybe.parameters.enum import CategoricalEncoding, TransferLearningMode
 from baybe.settings import active_settings
@@ -88,17 +89,61 @@ class TaskParameter(CategoricalParameter):
     encoding: CategoricalEncoding = field(default=CategoricalEncoding.INT, init=False)
     # See base class.
 
+    _override_kernel: None = field(init=False, default=None)
+    """Task parameters derive their kernel override from the transfer learning mode."""
+
     override_transfer_learning_mode: TransferLearningMode | None = field(
         default=None,
         converter=optional_c(TransferLearningMode),
     )
     """Optional override for how the task dimension is modeled.
 
-    Only applies to :class:`.GaussianProcessSurrogate`. When ``None``, the surrogate's
-    kernel factory decides how the task dimension is treated. When set, the surrogate
-    attaches the requested task kernel to a task-free base kernel derived from the
-    configured factory.
+    Only applies to :class:`.GaussianProcessSurrogate`. When ``None``, the kernel
+    factory decides. For the available modes, see
+    :class:`~baybe.parameters.enum.TransferLearningMode`.
     """
+
+    @override_transfer_learning_mode.validator
+    def _validate_override_transfer_learning_mode(  # noqa: DOC101, DOC103
+        self, attribute, value
+    ) -> None:
+        """Validate that RGPE has exactly one target task."""
+        if value is TransferLearningMode.RGPE and len(self.active_values) != 1:
+            raise ValueError(
+                f"The transfer learning mode "
+                f"'{TransferLearningMode.RGPE.name}' requires exactly one value in "
+                f"'{fields(type(self))._active_values.alias}', but got "
+                f"{len(self.active_values)}."
+            )
+
+    @override
+    @cached_property
+    def override_kernel(self) -> Kernel | None:
+        """The task kernel defined by the transfer learning mode, if any."""
+        from baybe.kernels.basic import (
+            IndexKernel,
+            PositiveIndexKernel,
+            _VanishingKernel,
+        )
+
+        n_tasks, names = len(self.values), (self.name,)
+        match mode := self.override_transfer_learning_mode:
+            case None:
+                return None
+            case TransferLearningMode.NAIVE | TransferLearningMode.RGPE:
+                # Neither mode models the task with a kernel: NAIVE pools all tasks
+                # into one GP, RGPE fits one GP per task
+                return _VanishingKernel(parameter_names=names)
+            case TransferLearningMode.POSITIVE_INDEX_KERNEL:
+                return PositiveIndexKernel(
+                    num_tasks=n_tasks, rank=n_tasks, parameter_names=names
+                )
+            case TransferLearningMode.INDEX_KERNEL:
+                return IndexKernel(
+                    num_tasks=n_tasks, rank=n_tasks, parameter_names=names
+                )
+            case _:
+                assert_never(mode)
 
 
 # Collect leftover original slotted classes processed by `attrs.define`

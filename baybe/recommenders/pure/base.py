@@ -22,7 +22,8 @@ from baybe.searchspace import SearchSpace
 from baybe.searchspace.continuous import SubspaceContinuous
 from baybe.searchspace.core import SearchSpaceType
 from baybe.searchspace.discrete import SubspaceDiscrete
-from baybe.serialization.core import add_type, converter
+from baybe.serialization import SerialMixin
+from baybe.serialization.core import converter
 from baybe.utils.boolean import is_abstract
 from baybe.utils.validation import preprocess_dataframe, validate_object_names
 
@@ -36,7 +37,7 @@ _DEPRECATION_ERROR_MESSAGE = (
 #   to use `register_hooks`. Probably, we need to update our documentation and
 #   explain how to work around that before we re-enable slots.
 @define(slots=False)
-class PureRecommender(ABC, RecommenderProtocol):
+class PureRecommender(ABC, RecommenderProtocol, SerialMixin):
     """Abstract base class for all pure recommenders."""
 
     compatibility: ClassVar[SearchSpaceType]
@@ -45,6 +46,10 @@ class PureRecommender(ABC, RecommenderProtocol):
     supports_discrete_subset_generating_constraints: ClassVar[bool] = False
     """Class variable indicating whether the recommender supports discrete
     subset-generating constraints."""
+
+    supports_pending_experiments: ClassVar[bool] = False
+    """Class variable indicating whether the recommender can make use of pending
+    experiments."""
 
     _deprecated_allow_repeated_recommendations: bool = field(
         alias="allow_repeated_recommendations",
@@ -67,7 +72,7 @@ class PureRecommender(ABC, RecommenderProtocol):
     )
     "Deprecated! Now handled by :class:`baybe.campaign.Campaign`."
 
-    def __attrs_post_init__(self):
+    def __attrs_post_init__(self) -> None:
         if (
             self._deprecated_allow_repeated_recommendations is not None
             or self._deprecated_allow_recommending_already_measured is not None
@@ -270,19 +275,7 @@ class PureRecommender(ABC, RecommenderProtocol):
         """
         is_hybrid_space = searchspace.type is SearchSpaceType.HYBRID
 
-        # Check discrete subset-generating constraint support
-        if (
-            searchspace.discrete.n_subsets > 0
-            and not self.supports_discrete_subset_generating_constraints
-        ):
-            constraint_types = {
-                type(c).__name__ for c in searchspace.discrete.constraints_batch
-            }
-            raise IncompatibilityError(
-                f"'{self.__class__.__name__}' does not support discrete "
-                f"subset-generating constraints. The search space contains: "
-                f"{constraint_types}."
-            )
+        self._validate_discrete_subset_support(searchspace)
 
         # Get discrete candidates
         candidates_exp, _ = searchspace.discrete.get_candidates()
@@ -309,26 +302,42 @@ class PureRecommender(ABC, RecommenderProtocol):
         # Return recommendations
         return rec
 
+    def _validate_discrete_subset_support(self, searchspace: SearchSpace, /) -> None:
+        """Validate that the recommender can handle the discrete subsets.
 
-@converter.register_unstructure_hook_factory(lambda x: issubclass(x, PureRecommender))
+        Args:
+            searchspace: The search space from which to generate recommendations.
+
+        Raises:
+            IncompatibilityError: If the search space contains discrete
+                subset-generating constraints but the recommender does not support them.
+        """
+        if (
+            searchspace.discrete.n_subsets > 0
+            and not self.supports_discrete_subset_generating_constraints
+        ):
+            constraint_types = {
+                type(c).__name__ for c in searchspace.discrete.constraints_batch
+            }
+            raise IncompatibilityError(
+                f"'{self.__class__.__name__}' does not support discrete "
+                f"subset-generating constraints. The search space contains: "
+                f"{constraint_types}."
+            )
+
+
+@converter.register_unstructure_hook_factory(
+    lambda x: issubclass(x, PureRecommender) and not is_abstract(x)
+)
 def _(cls: type[PureRecommender]) -> Callable[[PureRecommender], dict[str, Any]]:
     """Deprecation mechanism for allow_* flags."""  # noqa: D401
-
-    def drop_deprecated_flags(obj: PureRecommender, /) -> dict[str, Any]:
-        fn = make_dict_unstructure_fn(
-            cls,
-            converter,
-            _deprecated_allow_repeated_recommendations=cattrs.override(omit=True),
-            _deprecated_allow_recommending_already_measured=cattrs.override(omit=True),
-            _deprecated_allow_recommending_pending_experiments=cattrs.override(
-                omit=True
-            ),
-        )
-        if is_abstract(cls):
-            fn = add_type(fn)
-        return fn(obj)
-
-    return drop_deprecated_flags
+    return make_dict_unstructure_fn(
+        cls,
+        converter,
+        _deprecated_allow_repeated_recommendations=cattrs.override(omit=True),
+        _deprecated_allow_recommending_already_measured=cattrs.override(omit=True),
+        _deprecated_allow_recommending_pending_experiments=cattrs.override(omit=True),
+    )
 
 
 # Collect leftover original slotted classes processed by `attrs.define`
